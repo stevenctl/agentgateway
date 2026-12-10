@@ -2930,6 +2930,31 @@ fn test_de_backend_auth_rejects_unknown_fields() {
 	}
 }
 
+#[test]
+fn test_de_backend_auth_surfaces_inner_errors() {
+	use serde::de::IntoDeserializer;
+
+	// A typo in an assumeRole session name expression should point at the CEL, not
+	// at an opaque "did not match any variant" error.
+	let v = serde_json::json!({"aws": {"assumeRole": {
+		"roleArn": "arn:aws:iam::123456789012:role/x",
+		"sessionName": {"expression": "this is (( not cel"},
+	}}});
+	let err = super::de_backend_auth::<serde_json::Value>(v.into_deserializer()).unwrap_err();
+	assert!(
+		err.to_string().contains("Syntax error"),
+		"unexpected error: {err}"
+	);
+
+	// A malformed inline GCP credential should report the credential problem.
+	let v = serde_json::json!({"gcp": {"type": "idToken", "credential": "not json"}});
+	let err = super::de_backend_auth::<serde_json::Value>(v.into_deserializer()).unwrap_err();
+	assert!(
+		err.to_string().contains("GCP credential"),
+		"unexpected error: {err}"
+	);
+}
+
 /// A file-backed `backendAuth` key has to participate in config reloads, the
 /// same way `backendTLS` files and `jwtSign.signingKey` already do. Before this
 /// was resolved through the resource manager, the path was consumed during

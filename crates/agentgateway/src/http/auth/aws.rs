@@ -24,7 +24,8 @@ use crate::*;
 #[derive(Clone, Debug)]
 pub struct DefaultAwsServiceName(pub String);
 
-#[apply(schema!)]
+// Deserialize is hand-written below so variant errors aren't swallowed by untagged.
+#[apply(schema_ser_schema!)]
 #[serde(untagged)]
 pub enum AwsAuth {
 	/// Use explicit AWS credentials
@@ -65,6 +66,44 @@ pub enum AwsAuth {
 		/// Cached AssumeRole credentials, populated on first use.
 		#[serde(skip)]
 		#[cfg_attr(feature = "schema", schemars(skip))]
+		assume_role_cache: AwsAssumeRoleCache,
+	},
+}
+
+impl<'de> serde::Deserialize<'de> for AwsAuth {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		// Pick the variant from its keys, then parse only that one.
+		let v = serde_json::Value::deserialize(deserializer)?;
+		let variant = if v.get("accessKeyId").is_some() || v.get("secretAccessKey").is_some() {
+			"ExplicitConfig"
+		} else {
+			"Implicit"
+		};
+		AwsAuthDe::deserialize(serde_json::json!({ variant: v })).map_err(serde::de::Error::custom)
+	}
+}
+
+// Externally tagged mirror of AwsAuth, used only to parse a chosen variant.
+#[derive(serde::Deserialize)]
+#[serde(remote = "AwsAuth", deny_unknown_fields)]
+enum AwsAuthDe {
+	#[serde(rename_all = "camelCase")]
+	ExplicitConfig {
+		access_key_id: SecretString,
+		secret_access_key: SecretString,
+		region: Option<String>,
+		session_token: Option<SecretString>,
+		service_name: Option<String>,
+	},
+	#[serde(rename_all = "camelCase")]
+	Implicit {
+		service_name: Option<String>,
+		#[serde(default)]
+		region: Option<String>,
+		assume_role: Option<AwsAssumeRole>,
+		#[serde(skip)]
+		source_credentials_cache: AwsCredentialsCache,
+		#[serde(skip)]
 		assume_role_cache: AwsAssumeRoleCache,
 	},
 }
@@ -211,11 +250,8 @@ pub struct AwsSessionTag {
 /// Session name (RoleSessionName) in configuration form: a static string, or a
 /// CEL expression evaluated against each request. Untagged, so a plain string
 /// keeps its existing meaning.
-#[apply(schema!)]
-#[serde(
-	untagged,
-	expecting = "a session name string, or `{expression: ...}` with a valid CEL expression"
-)]
+#[apply(schema_ser_schema!)]
+#[serde(untagged)]
 pub enum AwsSessionName {
 	/// Static session name.
 	Static(String),
@@ -224,6 +260,25 @@ pub enum AwsSessionName {
 	/// expression does not produce a valid session name at request time, the
 	/// request is rejected.
 	Dynamic { expression: Arc<cel::Expression> },
+}
+
+// Custom impl so a bad CEL expression reports its parse error, not an untagged mismatch.
+impl<'de> serde::Deserialize<'de> for AwsSessionName {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		#[derive(serde::Deserialize)]
+		#[serde(deny_unknown_fields)]
+		struct Dynamic {
+			expression: Arc<cel::Expression>,
+		}
+		serde_untagged::UntaggedEnumVisitor::new()
+			.expecting("a session name string, or `{expression: ...}` with a valid CEL expression")
+			.string(|s| Ok(AwsSessionName::Static(s.to_string())))
+			.map(|map| {
+				let Dynamic { expression } = map.deserialize()?;
+				Ok(AwsSessionName::Dynamic { expression })
+			})
+			.deserialize(deserializer)
+	}
 }
 
 impl AwsSessionName {

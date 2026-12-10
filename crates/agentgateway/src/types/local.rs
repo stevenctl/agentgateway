@@ -2563,30 +2563,49 @@ where
 		}
 	}
 
-	Option::<BackendAuthCompat>::deserialize(deserializer)?
-		.map(|auth| match auth {
-			BackendAuthCompat::PlainKey { key, credentials } => Ok(LocalBackendAuth {
-				kind: Some(LocalBackendAuthKind::Key {
-					value: Some(key),
-					expression: None,
-					location: None,
-				}),
-				credentials,
+	// Dispatch on keys rather than untagged parsing so inner errors (e.g. bad CEL) surface.
+	let Some(v) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+		return Ok(None);
+	};
+	let compat = match v {
+		serde_json::Value::Object(mut m) if m.keys().any(|k| k != "key" && k != "credentials") => {
+			let credentials = m.remove("credentials");
+			let auth =
+				serde_json::from_value(serde_json::Value::Object(m)).map_err(serde::de::Error::custom)?;
+			match credentials {
+				Some(c) => BackendAuthCompat::FullWithCredentials {
+					auth,
+					credentials: serde_json::from_value(c).map_err(serde::de::Error::custom)?,
+				},
+				None => BackendAuthCompat::Full(auth),
+			}
+		},
+		// Key/credentials-only and scalar shapes are ambiguous; keep the untagged parse.
+		v => serde_json::from_value(v).map_err(serde::de::Error::custom)?,
+	};
+	match compat {
+		BackendAuthCompat::PlainKey { key, credentials } => Ok(LocalBackendAuth {
+			kind: Some(LocalBackendAuthKind::Key {
+				value: Some(key),
+				expression: None,
+				location: None,
 			}),
-			BackendAuthCompat::FullWithCredentials { auth, credentials } => Ok(LocalBackendAuth {
-				kind: Some(validate_auth::<D::Error>(auth)?),
-				credentials,
-			}),
-			BackendAuthCompat::CredentialsOnly { credentials } => Ok(LocalBackendAuth {
-				kind: None,
-				credentials,
-			}),
-			BackendAuthCompat::Full(auth) => Ok(LocalBackendAuth {
-				kind: Some(validate_auth::<D::Error>(auth)?),
-				credentials: Vec::new(),
-			}),
-		})
-		.transpose()
+			credentials,
+		}),
+		BackendAuthCompat::FullWithCredentials { auth, credentials } => Ok(LocalBackendAuth {
+			kind: Some(validate_auth::<D::Error>(auth)?),
+			credentials,
+		}),
+		BackendAuthCompat::CredentialsOnly { credentials } => Ok(LocalBackendAuth {
+			kind: None,
+			credentials,
+		}),
+		BackendAuthCompat::Full(auth) => Ok(LocalBackendAuth {
+			kind: Some(validate_auth::<D::Error>(auth)?),
+			credentials: Vec::new(),
+		}),
+	}
+	.map(Some)
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

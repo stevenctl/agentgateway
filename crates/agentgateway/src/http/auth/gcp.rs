@@ -14,7 +14,7 @@ use serde_json::Value;
 use tracing::trace;
 
 use super::BackendAuthError;
-use crate::serdes::{FileOrInline, schema};
+use crate::serdes::{FileOrInline, schema_ser_schema};
 use crate::types::agent::Target;
 use crate::util::ErrorContext;
 use crate::{apply, const_string, ser_redact};
@@ -22,7 +22,8 @@ use crate::{apply, const_string, ser_redact};
 const_string!(IdToken = "idToken");
 const_string!(AccessToken = "accessToken");
 
-#[apply(schema!)]
+// Deserialize is hand-written below so variant errors aren't swallowed by untagged.
+#[apply(schema_ser_schema!)]
 #[serde(untagged)]
 pub enum GcpAuth {
 	/// Fetch an id token
@@ -64,6 +65,38 @@ impl Default for GcpAuth {
 			credential: Default::default(),
 		}
 	}
+}
+
+impl<'de> Deserialize<'de> for GcpAuth {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		// Pick the variant from `type`, then parse only that one.
+		let v = Value::deserialize(deserializer)?;
+		let variant = if v.get("type").and_then(Value::as_str) == Some("idToken") {
+			"IdToken"
+		} else {
+			"AccessToken"
+		};
+		GcpAuthDe::deserialize(serde_json::json!({ variant: v })).map_err(serde::de::Error::custom)
+	}
+}
+
+// Externally tagged mirror of GcpAuth, used only to parse a chosen variant.
+#[derive(Deserialize)]
+#[serde(remote = "GcpAuth", deny_unknown_fields)]
+enum GcpAuthDe {
+	#[serde(rename_all = "camelCase")]
+	IdToken {
+		r#type: IdToken,
+		audience: Option<String>,
+		#[serde(default, deserialize_with = "deser_optional_credential")]
+		credential: Option<GcpCredential>,
+	},
+	AccessToken {
+		#[serde(default)]
+		r#type: Option<AccessToken>,
+		#[serde(default, deserialize_with = "deser_optional_credential")]
+		credential: Option<GcpCredential>,
+	},
 }
 
 fn deser_optional_credential<'de, D>(deserializer: D) -> Result<Option<GcpCredential>, D::Error>
