@@ -89,6 +89,7 @@ pub struct RequestText {
 	// allows associating a RequestText to the index of the message in the
 	// simplified view of the request message list `RequestType::get_messages()`
 	pub get_messages_idx: Option<usize>,
+	pub message: Option<usize>,
 }
 
 impl RequestText {
@@ -96,16 +97,22 @@ impl RequestText {
 		Self {
 			scope,
 			get_messages_idx: Some(message),
+			message: Some(message),
+		}
+	}
+
+	pub(crate) fn within(scope: ContentScope, message: Option<usize>) -> Self {
+		Self {
+			scope,
+			get_messages_idx: None,
+			message,
 		}
 	}
 }
 
 impl From<ContentScope> for RequestText {
 	fn from(scope: ContentScope) -> Self {
-		Self {
-			scope,
-			get_messages_idx: None,
-		}
+		Self::within(scope, None)
 	}
 }
 

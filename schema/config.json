@@ -5874,6 +5874,9 @@
           "items": {
             "$ref": "#/$defs/ResponseGuard"
           }
+        },
+        "scan": {
+          "$ref": "#/$defs/RequestScan"
         }
       },
       "additionalProperties": false
@@ -6806,6 +6809,13 @@
             "azureContentSafety"
           ]
         }
+      ]
+    },
+    "RequestScan": {
+      "type": "string",
+      "enum": [
+        "all",
+        "newContent"
       ]
     },
     "PromptEnrichment": {

@@ -341,10 +341,13 @@ impl RequestType for Request {
 			visit_content_text(system, &mut |text| f(text_ref, text));
 		}
 		for (index, content) in self.inner.contents.iter_mut().enumerate() {
+			let message = next_message + index;
 			for part in &mut content.parts {
-				visit_tool_part_text(part, &mut |scope, text| f(scope.into(), text));
+				visit_tool_part_text(part, &mut |scope, text| {
+					f(RequestText::within(scope, Some(message)), text)
+				});
 			}
-			let text_ref = RequestText::in_message(ContentScope::Messages, next_message + index);
+			let text_ref = RequestText::in_message(ContentScope::Messages, message);
 			visit_content_text(content, &mut |text| f(text_ref, text));
 		}
 	}

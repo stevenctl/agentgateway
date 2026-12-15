@@ -617,14 +617,16 @@ impl RequestType for Request {
 			None => {},
 		}
 		for (index, msg) in self.messages.iter_mut().enumerate() {
-			let content =
-				RequestText::in_message(ContentScope::Messages, index + usize::from(has_system));
+			let message = index + usize::from(has_system);
+			let content = RequestText::in_message(ContentScope::Messages, message);
 			match &mut msg.content {
 				Some(ContentBlock::Text(text)) => f(content, text),
 				Some(ContentBlock::Array(parts)) => {
 					for part in parts.iter_mut() {
 						if let ContentPart::Unknown(value) = part {
-							visit_tool_part_text(value, &mut |scope, text| f(scope.into(), text));
+							visit_tool_part_text(value, &mut |scope, text| {
+								f(RequestText::within(scope, Some(message)), text)
+							});
 						}
 					}
 					crate::types::scan_text_runs(

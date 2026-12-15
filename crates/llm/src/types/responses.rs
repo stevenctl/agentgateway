@@ -99,6 +99,7 @@ impl RawInputItem {
 			let content = RequestText {
 				scope,
 				get_messages_idx: message,
+				message,
 			};
 			match self.0.get_mut("content") {
 				Some(Value::String(text)) => f(content, text),
@@ -106,7 +107,7 @@ impl RawInputItem {
 					// assistant refusal parts carry prose under `refusal`, not `text`
 					for part in parts.iter_mut() {
 						visit_json_at(part, &["refusal"], scope, &mut |scope, text| {
-							f(scope.into(), text)
+							f(RequestText::within(scope, message), text)
 						});
 					}
 					scan_value_text_runs(parts, &mut |text| f(content, text));

@@ -11,6 +11,7 @@ async fn webhook_fail_open_emits_single_metric() {
 	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies};
 
 	let guard = PromptGuard {
+		scan: Default::default(),
 		streaming: Default::default(),
 		request: vec![RequestGuard {
 			rejection: Default::default(),
@@ -316,6 +317,7 @@ fn azure_guard_with_analyze(at: AnalyzeTextConfig) -> AzureContentSafety {
 #[cfg(test)]
 fn prompt_guard_with_azure_request(at: AnalyzeTextConfig) -> PromptGuard {
 	PromptGuard {
+		scan: Default::default(),
 		streaming: Default::default(),
 		request: vec![RequestGuard {
 			rejection: Default::default(),
@@ -352,6 +354,7 @@ fn azure_category_thresholds_mutually_exclusive_on_response_guard() {
 		halt_on_blocklist_hit: None,
 	};
 	let pg = PromptGuard {
+		scan: Default::default(),
 		streaming: Default::default(),
 		request: vec![],
 		response: vec![ResponseGuard {
@@ -410,6 +413,7 @@ fn azure_guard_without_a_check_is_rejected() {
 #[test]
 fn azure_response_guard_requires_analyze_text_only() {
 	let response_guard = |acs| PromptGuard {
+		scan: Default::default(),
 		streaming: Default::default(),
 		request: vec![],
 		response: vec![ResponseGuard {
@@ -1716,7 +1720,8 @@ fn bedrock_scope_skips_tool_texts_and_keeps_mask_aligned() {
 		}))
 		.unwrap();
 
-	let (sent, in_scope) = Policy::scoped_request_texts(&mut req, &message_scopes());
+	let (sent, in_scope) =
+		Policy::scoped_request_texts(&mut req, TextFilter::scoped(&message_scopes()));
 	assert_eq!(sent, vec!["be helpful", "email jane@example.com please"]);
 	assert_eq!(in_scope, vec![true, false, true]);
 
@@ -3032,6 +3037,7 @@ async fn regex_reject_records_guardrail_info() {
 	let (_, rejection) = Policy::apply_single_request_guard(
 		&guard,
 		&mut req,
+		None,
 		&::http::HeaderMap::new(),
 		&client,
 		None,
@@ -3062,8 +3068,12 @@ fn regex_evaluation_does_not_mutate_until_enforced() {
 	};
 
 	let rejection = RequestRejection::default();
-	let result =
-		Policy::evaluate_regex_request(&mut req, &rules, &rejection, &default_content_scope());
+	let result = Policy::evaluate_regex_request(
+		&mut req,
+		&rules,
+		&rejection,
+		TextFilter::scoped(&default_content_scope()),
+	);
 	assert!(matches!(&result, GuardrailOutcome::Masked(_)));
 	assert_eq!(serde_json::to_value(&req).unwrap(), before);
 
@@ -5121,4 +5131,151 @@ mod webhook_mask {
 			assert!(matches!(mutation, RequestGuardMutation::Messages(m) if m == reply));
 		}
 	}
+}
+
+fn new_content_ssn_guard() -> PromptGuard {
+	PromptGuard {
+		streaming: Default::default(),
+		request: vec![RequestGuard {
+			rejection: Default::default(),
+			scope: default_content_scope(),
+			kind: RequestGuardKind::Regex(RegexRules {
+				action: Action::Reject,
+				rules: ssn_only(),
+			}),
+		}],
+		response: vec![],
+		scan: RequestScan::NewContent,
+	}
+}
+
+async fn new_content_rejected(fmt: ChatFmt, input: serde_json::Value) -> bool {
+	let policy = Policy {
+		prompt_guard: Some(new_content_ssn_guard()),
+		..Default::default()
+	};
+	let mut completions: crate::llm::types::completions::Request;
+	let mut messages: crate::llm::types::messages::Request;
+	let mut responses: crate::llm::types::responses::Request;
+	let mut gemini: crate::llm::types::gemini::Request;
+	let req: &mut dyn RequestType = match fmt {
+		ChatFmt::Completions => {
+			completions = serde_json::from_value(input).unwrap();
+			&mut completions
+		},
+		ChatFmt::Anthropic => {
+			messages = serde_json::from_value(input).unwrap();
+			&mut messages
+		},
+		ChatFmt::Responses => {
+			responses = serde_json::from_value(input).unwrap();
+			&mut responses
+		},
+		ChatFmt::Gemini => {
+			gemini = serde_json::from_value(input).unwrap();
+			&mut gemini
+		},
+	};
+	policy
+		.apply_prompt_guard(
+			&crate::test_helpers::policy_client(),
+			req,
+			&::http::HeaderMap::new(),
+			None,
+			None,
+			None,
+		)
+		.await
+		.unwrap()
+		.is_some()
+}
+
+// An agent loop: the user asked earlier, the model called a tool, and the tool result is new.
+#[rstest::rstest]
+#[case::completions(ChatFmt::Completions, serde_json::json!({
+	"model": "gpt-4o",
+	"messages": [
+		{"role": "user", "content": "SSN"},
+		{"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "fetch", "arguments": "{}"}}]},
+		{"role": "tool", "tool_call_id": "c1", "content": "PAGE"},
+	]
+}))]
+#[case::messages(ChatFmt::Anthropic, serde_json::json!({
+	"model": "claude",
+	"max_tokens": 10,
+	"messages": [
+		{"role": "user", "content": "SSN"},
+		{"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "fetch", "input": {}}]},
+		{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "PAGE"}]},
+	]
+}))]
+#[case::responses(ChatFmt::Responses, serde_json::json!({
+	"model": "gpt-4o",
+	"input": [
+		{"role": "user", "content": "SSN"},
+		{"role": "assistant", "content": "noted"},
+		{"role": "user", "content": "PAGE"},
+	]
+}))]
+#[case::gemini(ChatFmt::Gemini, serde_json::json!({
+	"contents": [
+		{"role": "user", "parts": [{"text": "SSN"}]},
+		{"role": "model", "parts": [{"functionCall": {"name": "fetch", "args": {}}}]},
+		{"role": "user", "parts": [{"text": "PAGE"}]},
+	]
+}))]
+#[tokio::test]
+async fn new_content_scans_only_after_the_last_model_turn(
+	#[case] fmt: ChatFmt,
+	#[case] template: serde_json::Value,
+) {
+	let fill = |history: &str, tail: &str| {
+		serde_json::from_str(
+			&template
+				.to_string()
+				.replace("SSN", history)
+				.replace("PAGE", tail),
+		)
+		.unwrap()
+	};
+	let ssn = "my ssn is 123-45-6789";
+	assert!(!new_content_rejected(fmt, fill(ssn, "clean page")).await);
+	assert!(new_content_rejected(fmt, fill("clean question", ssn)).await);
+}
+
+#[tokio::test]
+async fn new_content_scans_prefilled_turn_as_new() {
+	// The client prefills the model's reply, so the question before it is still new.
+	let input = serde_json::json!({
+		"model": "claude",
+		"max_tokens": 10,
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "hello"},
+			{"role": "user", "content": "my ssn is 123-45-6789"},
+			{"role": "assistant", "content": "Sure,"},
+		]
+	});
+	assert!(new_content_rejected(ChatFmt::Anthropic, input).await);
+}
+
+#[test]
+fn new_content_rejects_webhook_guards() {
+	let mut guard = new_content_ssn_guard();
+	guard.request.push(RequestGuard {
+		rejection: Default::default(),
+		scope: default_content_scope(),
+		kind: RequestGuardKind::Webhook(Webhook {
+			target: crate::types::agent::SimpleBackendReferenceWithPolicies {
+				target: Arc::new(crate::types::agent::SimpleBackendReference::Invalid),
+				policies: vec![],
+			}
+			.into(),
+			headers: Default::default(),
+			forward_header_matches: vec![],
+			failure_mode: FailureMode::FailOpen,
+			action: RejectAuditAction::Reject,
+		}),
+	});
+	assert!(guard.validate().is_err());
 }

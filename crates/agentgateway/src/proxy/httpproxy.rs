@@ -4306,6 +4306,7 @@ mod tests {
 	) -> crate::store::LLMResponsePolicies {
 		let policy = llm::Policy {
 			prompt_guard: Some(PromptGuard {
+				scan: Default::default(),
 				streaming,
 				request: vec![],
 				response: vec![response_regex_guard()],

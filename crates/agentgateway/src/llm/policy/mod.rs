@@ -316,10 +316,20 @@ pub struct PromptGuard {
 	/// Guards applied to LLM responses before they reach the client.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub response: Vec<ResponseGuard>,
+	#[serde(default, skip_serializing_if = "RequestScan::is_all")]
+	pub scan: RequestScan,
 }
 
 impl PromptGuard {
 	pub(crate) fn validate(&self) -> Result<(), String> {
+		if self.scan == RequestScan::NewContent
+			&& self
+				.request
+				.iter()
+				.any(|g| matches!(g.kind, RequestGuardKind::Webhook(_)))
+		{
+			return Err("scan: newContent cannot be used with webhook request guards".into());
+		}
 		for guard in &self.request {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
@@ -360,6 +370,50 @@ impl PromptGuardStreamingMode {
 	pub(crate) fn is_enabled(&self) -> bool {
 		*self == Self::Enabled
 	}
+}
+
+#[apply(schema!)]
+#[derive(Default, Copy, PartialEq, Eq)]
+pub enum RequestScan {
+	#[default]
+	All,
+	NewContent,
+}
+
+impl RequestScan {
+	pub(crate) fn is_all(&self) -> bool {
+		*self == Self::All
+	}
+}
+
+#[derive(Clone, Copy)]
+struct TextFilter<'a> {
+	scope: &'a [ContentScope],
+	history_end: Option<usize>,
+}
+
+impl<'a> TextFilter<'a> {
+	#[cfg(test)]
+	fn scoped(scope: &'a [ContentScope]) -> Self {
+		Self {
+			scope,
+			history_end: None,
+		}
+	}
+
+	fn selects(&self, text: crate::llm::RequestText) -> bool {
+		let history = self
+			.history_end
+			.zip(text.message)
+			.is_some_and(|(end, message)| message <= end);
+		!history && self.scope.contains(&text.scope)
+	}
+}
+
+fn history_end(req: &dyn RequestType) -> Option<usize> {
+	let messages = req.get_messages();
+	let (_, earlier) = messages.split_last()?;
+	earlier.iter().rposition(|m| m.role == "assistant")
 }
 
 enum GuardrailOutcome<Mask> {
@@ -588,6 +642,7 @@ impl crate::llm::RequestType for TextRequest {
 			crate::llm::RequestText {
 				scope: ContentScope::Messages,
 				get_messages_idx: Some(0),
+				message: Some(0),
 			},
 			&mut self.content,
 		);
@@ -618,6 +673,7 @@ impl PromptGuard {
 			match Policy::apply_single_request_guard(
 				g,
 				&mut req,
+				None,
 				&headers,
 				client,
 				claims.clone(),
@@ -1008,6 +1064,11 @@ impl Policy {
 		if let Some(log) = guardrail_log {
 			log.non_atomic_mutate(|entries| entries.retain(|e| e.phase != "request"));
 		}
+		let history_end = self
+			.prompt_guard
+			.as_ref()
+			.filter(|g| g.scan == RequestScan::NewContent)
+			.and_then(|_| history_end(req));
 		for g in self
 			.prompt_guard
 			.as_ref()
@@ -1017,6 +1078,7 @@ impl Policy {
 			let (action, rejection) = Self::apply_single_request_guard(
 				g,
 				req,
+				history_end,
 				http_headers,
 				client,
 				claims.clone(),
@@ -1034,25 +1096,34 @@ impl Policy {
 
 	/// Evaluate and enforce one request guard. Provider-specific code only
 	/// produces an evaluation; common code below applies its decision.
+	#[allow(clippy::too_many_arguments)]
 	async fn apply_single_request_guard(
 		guard: &RequestGuard,
 		req: &mut dyn RequestType,
+		history_end: Option<usize>,
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		claims: Option<Claims>,
 		original: Option<&cel::RequestSnapshot>,
 		guardrail_log: Option<&GuardrailLog>,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
-		let (outcome, detail) =
-			match Self::evaluate_single_request_guard(guard, req, http_headers, client, claims, original)
-				.await
-			{
-				Err(e) if guard.failure_mode() == FailureMode::FailOpen => {
-					tracing::warn!("request guard error, failing open: {e}");
-					(GuardrailOutcome::FailOpen, None)
-				},
-				result => result?,
-			};
+		let (outcome, detail) = match Self::evaluate_single_request_guard(
+			guard,
+			req,
+			history_end,
+			http_headers,
+			client,
+			claims,
+			original,
+		)
+		.await
+		{
+			Err(e) if guard.failure_mode() == FailureMode::FailOpen => {
+				tracing::warn!("request guard error, failing open: {e}");
+				(GuardrailOutcome::FailOpen, None)
+			},
+			result => result?,
+		};
 		let (action, rejection) = Self::apply_request_guard_outcome(outcome, req)?;
 		record_guardrail(
 			guardrail_log,
@@ -1067,32 +1138,30 @@ impl Policy {
 	async fn evaluate_single_request_guard(
 		guard: &RequestGuard,
 		req: &mut dyn RequestType,
+		history_end: Option<usize>,
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		claims: Option<Claims>,
 		original: Option<&cel::RequestSnapshot>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
+		let filter = TextFilter {
+			scope: &guard.scope,
+			history_end,
+		};
 		match &guard.kind {
 			RequestGuardKind::Regex(rg) => Ok((
-				Self::evaluate_regex_request(req, rg, &guard.rejection, &guard.scope),
+				Self::evaluate_regex_request(req, rg, &guard.rejection, filter),
 				None,
 			)),
 			RequestGuardKind::Webhook(wh) => {
 				Self::evaluate_webhook_request(req, http_headers, client, wh, original).await
 			},
 			RequestGuardKind::OpenAIModeration(m) => {
-				Self::evaluate_moderation(req, claims, client, m, &guard.rejection, &guard.scope).await
+				Self::evaluate_moderation(req, claims, client, m, &guard.rejection, filter).await
 			},
 			RequestGuardKind::BedrockGuardrails(bg) => {
-				Self::evaluate_bedrock_guardrails_request(
-					req,
-					claims,
-					client,
-					bg,
-					&guard.rejection,
-					&guard.scope,
-				)
-				.await
+				Self::evaluate_bedrock_guardrails_request(req, claims, client, bg, &guard.rejection, filter)
+					.await
 			},
 			RequestGuardKind::GoogleModelArmor(gma) => {
 				Self::evaluate_google_model_armor_request(
@@ -1101,7 +1170,7 @@ impl Policy {
 					client,
 					gma,
 					&guard.rejection,
-					&guard.scope,
+					filter,
 				)
 				.await
 			},
@@ -1112,7 +1181,7 @@ impl Policy {
 					client,
 					acs,
 					&guard.rejection,
-					&guard.scope,
+					filter,
 				)
 				.await
 			},
@@ -1125,9 +1194,9 @@ impl Policy {
 		client: &PolicyClient,
 		moderation: &Moderation,
 		rejection: &RequestRejection,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
-		let (content, _) = Self::scoped_request_texts(req, guard_scope);
+		let (content, _) = Self::scoped_request_texts(req, filter);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
@@ -1185,9 +1254,9 @@ impl Policy {
 		client: &PolicyClient,
 		guardrails: &BedrockGuardrails,
 		rejection: &RequestRejection,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
-		let (content, in_scope) = Self::scoped_request_texts(req, guard_scope);
+		let (content, in_scope) = Self::scoped_request_texts(req, filter);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
@@ -1301,9 +1370,9 @@ impl Policy {
 		client: &PolicyClient,
 		model_armor: &GoogleModelArmor,
 		rejection: &RequestRejection,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
-		let (content, _) = Self::scoped_request_texts(req, guard_scope);
+		let (content, _) = Self::scoped_request_texts(req, filter);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
@@ -1336,9 +1405,9 @@ impl Policy {
 		client: &PolicyClient,
 		config: &AzureContentSafety,
 		rejection: &RequestRejection,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
-		let (content, _) = Self::scoped_request_texts(req, guard_scope);
+		let (content, _) = Self::scoped_request_texts(req, filter);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
@@ -1494,12 +1563,12 @@ impl Policy {
 
 	fn scoped_request_texts(
 		req: &mut dyn RequestType,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> (Vec<String>, Vec<bool>) {
 		let mut texts = Vec::new();
 		let mut in_scope = Vec::new();
 		req.visit_text_mut(&mut |content, text| {
-			let keep = guard_scope.contains(&content.scope);
+			let keep = filter.selects(content);
 			in_scope.push(keep);
 			if keep {
 				texts.push(text.clone());
@@ -1535,7 +1604,7 @@ impl Policy {
 		rej: &RequestRejection,
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<GuardrailAction> {
-		let outcome = Self::evaluate_regex_request(req, rgx, rej, guard_scope);
+		let outcome = Self::evaluate_regex_request(req, rgx, rej, TextFilter::scoped(guard_scope));
 		let (action, _) = Self::apply_request_guard_outcome(outcome, req)?;
 		Ok(action)
 	}
@@ -1544,7 +1613,7 @@ impl Policy {
 		req: &mut dyn RequestType,
 		rgx: &RegexRules,
 		rejection: &RequestRejection,
-		guard_scope: &[ContentScope],
+		filter: TextFilter<'_>,
 	) -> GuardrailOutcome<RequestGuardMutation> {
 		let mut replacements = Vec::new();
 		let mut rejected = false;
@@ -1554,7 +1623,7 @@ impl Policy {
 				return;
 			}
 			// out-of-scope texts still occupy a slot so the mask replay stays aligned
-			if !guard_scope.contains(&content.scope) {
+			if !filter.selects(content) {
 				replacements.push(None);
 				return;
 			}

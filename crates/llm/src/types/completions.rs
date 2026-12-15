@@ -764,7 +764,9 @@ impl super::RequestType for Request {
 				None => {},
 			}
 
-			let mut tool_text = |scope: ContentScope, text: &mut String| f(scope.into(), text);
+			let mut tool_text = |scope: ContentScope, text: &mut String| {
+				f(super::RequestText::within(scope, Some(index)), text)
+			};
 			// in completions API, tool call args are json-in-json
 			// avoiding parsing means a mask can potentially break the json
 			for call in msg.tool_calls.iter_mut().flatten() {

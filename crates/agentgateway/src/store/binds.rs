@@ -4806,6 +4806,7 @@ mod tests {
 		}));
 		let prompt_guard_policy = BackendTrafficPolicy::AI(Arc::new(llm::Policy {
 			prompt_guard: Some(PromptGuard {
+				scan: Default::default(),
 				streaming: Default::default(),
 				request: vec![RequestGuard {
 					rejection: Default::default(),
@@ -4855,6 +4856,7 @@ mod tests {
 		let attached = BackendPolicies {
 			llm: Some(Arc::new(llm::Policy {
 				prompt_guard: Some(PromptGuard {
+					scan: Default::default(),
 					streaming: Default::default(),
 					request: vec![RequestGuard {
 						rejection: Default::default(),

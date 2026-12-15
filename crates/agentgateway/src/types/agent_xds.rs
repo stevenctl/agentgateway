@@ -1179,6 +1179,7 @@ fn convert_backend_ai_policy(
 			};
 
 		let guard = llm::policy::PromptGuard {
+			scan: Default::default(),
 			streaming,
 			request,
 			response: response.collect::<Result<Vec<_>, ProtoError>>()?,
