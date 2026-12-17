@@ -1,0 +1,22 @@
+{
+  "model": "replaceme",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Rename ssn to id.\nssn = \"123-45-6789\""
+    }
+  ],
+  "prediction": {
+    "type": "content",
+    "content": [
+      {
+        "type": "text",
+        "text": "ssn ="
+      },
+      {
+        "type": "text",
+        "text": "\"123-45-6789\""
+      }
+    ]
+  }
+}

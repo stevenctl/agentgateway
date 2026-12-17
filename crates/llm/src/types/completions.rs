@@ -648,6 +648,21 @@ impl super::RequestType for Request {
 	}
 
 	fn get_messages(&self) -> Vec<SimpleChatCompletionMessage> {
+		let prediction =
+			self
+				.rest
+				.pointer("/prediction/content")
+				.map(|content| SimpleChatCompletionMessage {
+					role: strng::new("assistant"),
+					content: match content {
+						serde_json::Value::String(text) => strng::new(text),
+						serde_json::Value::Array(parts) => super::join_text(
+							parts.iter().filter_map(|part| part.get("text")?.as_str()),
+							' ',
+						),
+						_ => Default::default(),
+					},
+				});
 		self
 			.messages
 			.iter()
@@ -667,6 +682,7 @@ impl super::RequestType for Request {
 					content,
 				}
 			})
+			.chain(prediction)
 			.collect()
 	}
 
@@ -737,7 +753,18 @@ impl super::RequestType for Request {
 		messages
 	}
 
-	fn set_messages(&mut self, messages: Vec<SimpleChatCompletionMessage>) {
+	fn set_messages(&mut self, mut messages: Vec<SimpleChatCompletionMessage>) {
+		let prediction = self
+			.rest
+			.as_object_mut()
+			.and_then(|rest| rest.shift_remove("prediction"));
+		if prediction.is_some_and(|p| p.get("content").is_some())
+			&& messages
+				.last()
+				.is_some_and(|m| m.role.as_str() == "assistant")
+		{
+			messages.pop();
+		}
 		self.messages = messages.into_iter().map(convert_message).collect();
 	}
 
@@ -788,12 +815,22 @@ impl super::RequestType for Request {
 				&mut tool_text,
 			);
 		}
-		super::visit_json_at(
-			&mut self.rest,
-			&["prediction", "content"],
-			ContentScope::Messages,
-			&mut |scope, text| f(scope.into(), text),
-		);
+		let prediction = super::RequestText::in_message(ContentScope::Messages, self.messages.len());
+		match self.rest.pointer_mut("/prediction/content") {
+			Some(serde_json::Value::String(text)) => f(prediction, text),
+			Some(serde_json::Value::Array(parts)) => super::scan_text_runs(
+				parts,
+				" ",
+				|part| match part.get_mut("text") {
+					Some(serde_json::Value::String(text)) => Some(text),
+					_ => None,
+				},
+				|_| None,
+				&[],
+				&mut |text| f(prediction, text),
+			),
+			_ => {},
+		}
 	}
 }
 
