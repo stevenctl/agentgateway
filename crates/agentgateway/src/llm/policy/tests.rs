@@ -4937,6 +4937,51 @@ mod webhook_mask {
 		);
 	}
 
+	fn predicted_edit() -> Value {
+		json!({
+			"model": "gpt-4.1-mini",
+			"messages": [
+				{"role": "system", "content": "be helpful"},
+				{"role": "user", "content": "Rename ssn to id.\nssn = \"123-45-6789\""},
+			],
+			"prediction": {"type": "content", "content": "ssn = \"123-45-6789\""},
+		})
+	}
+
+	#[test]
+	fn masks_predicted_output() {
+		let mut req: completions::Request = request(predicted_edit());
+		apply_mask(&mut req, &[(2, "ssn = \"<ssn>\"")]);
+		assert_eq!(
+			req.to_value().unwrap(),
+			with(
+				predicted_edit(),
+				"/prediction/content",
+				json!("ssn = \"<ssn>\"")
+			)
+		);
+	}
+
+	#[tokio::test]
+	async fn rebuild_drops_predicted_output() {
+		let client = crate::test_helpers::policy_client();
+		let mut req: completions::Request = request(predicted_edit());
+		let reply = json!([
+			{"role": "user", "content": "Rename ssn to id.\nssn = \"<ssn>\""},
+			{"role": "assistant", "content": "ssn = \"<ssn>\""},
+		]);
+
+		webhook_round_trip(&client, &mut req, reply).await;
+
+		assert_eq!(
+			req.to_value().unwrap(),
+			json!({
+				"model": "gpt-4.1-mini",
+				"messages": [{"role": "user", "content": "Rename ssn to id.\nssn = \"<ssn>\""}],
+			})
+		);
+	}
+
 	#[test]
 	fn unchanged_reply_leaves_body_untouched() {
 		let body = json!({
